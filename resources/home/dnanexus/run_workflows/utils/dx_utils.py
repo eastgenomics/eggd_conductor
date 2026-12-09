@@ -12,7 +12,6 @@ from typing import Tuple
 
 import dxpy as dx
 from packaging.version import Version, parse
-
 from utils.utils import prettier_print
 from utils.WebClasses import Slack
 
@@ -378,6 +377,37 @@ def wait_on_done(analysis, analysis_name, all_job_ids) -> None:
             dx.DXAnalysis(dxid=job).wait_on_done()
 
     print("All jobs to wait on completed")
+
+
+def filter_job_output(job_id: str, patterns: list, field: str):
+    """Get a specific file from a job using patterns and an output field
+
+    Parameters
+    ----------
+    job_id : str
+        Job id to look at
+    patterns : list
+        Patterns to filter with
+    field : str
+        Output field to look into for files
+
+    Returns
+    -------
+    dict
+        Dict containing the project and file ids
+    """
+
+    job = dx.DXJob(job_id)
+    job_desc = job.describe()
+
+    for link in job_desc["output"][field]:
+        file = dx.DXFile(link, project=job_desc["project"])
+
+        for pattern in patterns:
+            if re.search(pattern, file.name):
+                return {"project": job_desc["project"], "id": file.id}
+
+    return
 
 
 def terminate_jobs(jobs) -> None:

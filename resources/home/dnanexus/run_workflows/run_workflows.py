@@ -11,46 +11,45 @@ inputs are valid.
 """
 
 import argparse
-from itertools import zip_longest
 import json
 import math
 import os
 import pathlib
 import subprocess
 import traceback
+from itertools import zip_longest
 
 import dxpy as dx
-
-from utils.AssayHandler import AssayHandler
-from utils.dx_utils import (
-    get_json_configs,
-    filter_highest_config_version,
-    wait_on_done,
-    terminate_jobs,
-    invite_participants_in_project,
-)
 from utils import manage_dict
-from utils.WebClasses import Jira, Slack
-from utils.utils import (
-    load_config,
-    load_test_data,
-    match_samples_to_assays,
-    preprocess_exclusion_patterns,
-    exclude_samples,
-    parse_sample_sheet,
-    prettier_print,
-    time_stamp,
-    select_instance_types,
-    create_project_name,
-    write_job_summary,
-    get_previous_job_from_job_reuse,
-)
+from utils.AssayHandler import AssayHandler
 from utils.demultiplexing import (
     demultiplex,
     get_demultiplex_job_details,
     move_demultiplex_qc_files,
     set_config_for_demultiplexing,
 )
+from utils.dx_utils import (
+    filter_highest_config_version,
+    get_json_configs,
+    invite_participants_in_project,
+    terminate_jobs,
+    wait_on_done,
+)
+from utils.utils import (
+    create_project_name,
+    exclude_samples,
+    get_previous_job_from_job_reuse,
+    load_config,
+    load_test_data,
+    match_samples_to_assays,
+    parse_sample_sheet,
+    preprocess_exclusion_patterns,
+    prettier_print,
+    select_instance_types,
+    time_stamp,
+    write_job_summary,
+)
+from utils.WebClasses import Jira, Slack
 
 
 def parse_args() -> argparse.Namespace:
@@ -334,6 +333,59 @@ def main():
     for assay_handler, limiting_nb in zip_longest(
         assay_handlers, limiting_nb_per_assay
     ):
+        assay_handler.ticket = None
+
+        # go through the tickets to try and assign one to the assay handler
+        for ticket in filtered_tickets:
+            # get the assay code in the ticket
+            assay_options = [
+                subfield["value"]
+                for field, subfields in ticket["fields"].items()
+                if field == "customfield_10070"
+                for subfield in subfields
+            ]
+
+            # tickets should only have one assay code
+            if len(assay_options) == 1:
+                if assay_options[0] in assay_handler.assay:
+                    prettier_print(
+                        f"Assigned {ticket['key']} to {run_id} - "
+                        f"{assay_handler.assay}:{assay_handler.version}"
+                    )
+                    # store the whole ticket to be able to access its fields
+                    assay_handler.ticket = ticket
+
+                    # add comment to Jira ticket for run to link to
+                    # this eggd_conductor job
+                    jira.add_comment(
+                        comment=(
+                            "This run was processed automatically by "
+                            "eggd_conductor: "
+                        ),
+                        url=f"https://{os.environ.get('conductor_job_url')}",
+                        ticket=ticket["id"],
+                    )
+
+            elif len(assay_options) == 0:
+                ticket_errors.append(
+                    f"Ticket {ticket['key']} could be assigned to "
+                    f"{run_id} - {assay_handler.assay}:{assay_handler.version} but has no assays"
+                )
+
+            else:
+                ticket_errors.append(
+                    f"Ticket {ticket['key']} could be assigned to "
+                    f"{run_id} - {assay_handler.assay}:{assay_handler.version} but has multiple assays: "
+                    f"{';'.join(assay_options)}"
+                )
+
+        # check if a ticket has been assigned to the assay handler
+        if assay_handler.ticket is None:
+            ticket_errors.append(
+                f"{run_id} - {assay_handler.assay} couldn't be assigned a "
+                "ticket"
+            )
+
         if limiting_nb:
             assay_handler.limit_samples(limit_nb=limiting_nb)
 
@@ -346,9 +398,25 @@ def main():
             assay_handler.project = project
 
         else:
+            if assay_handler.ticket:
+                # the run type field can be empty
+                run_type = [
+                    subfield["value"]
+                    for subfield in assay_handler.ticket["fields"].get(
+                        "customfield_10483"
+                    )
+                    or []
+                ]
+            else:
+                run_type = ["Production"]
+
             # create dnanexus project name
             project_name = create_project_name(
-                run_id, assay_handler.assay, args.development, args.testing
+                run_id,
+                assay_handler.assay,
+                args.development,
+                args.testing,
+                run_type,
             )
             assay_handler.get_or_create_dx_project(
                 project_name, run_id, args.testing
@@ -371,57 +439,6 @@ def main():
                 "config and re-run"
             )
 
-        assay_handler.ticket = None
-
-        # go through the tickets to try and assign one to the assay handler
-        for ticket in filtered_tickets:
-            # get the assay code in the ticket
-            assay_options = [
-                subfield["value"]
-                for field, subfields in ticket["fields"].items()
-                if field == "customfield_10070"
-                for subfield in subfields
-            ]
-
-            # tickets should only have one assay code
-            if len(assay_options) == 1:
-                if assay_options[0] in assay_handler.assay:
-                    prettier_print(
-                        f"Assigned {ticket['key']} to {assay_handler}"
-                    )
-                    assay_handler.ticket = ticket["id"]
-
-                    # add comment to Jira ticket for run to link to
-                    # this eggd_conductor job
-                    jira.add_comment(
-                        comment=(
-                            "This run was processed automatically by "
-                            "eggd_conductor: "
-                        ),
-                        url=f"https://{os.environ.get('conductor_job_url')}",
-                        ticket=ticket["id"],
-                    )
-
-            elif len(assay_options) == 0:
-                ticket_errors.append(
-                    f"Ticket {ticket['key']} could be assigned to "
-                    f"{assay_handler} but has no assays"
-                )
-
-            else:
-                ticket_errors.append(
-                    f"Ticket {ticket['key']} could be assigned to "
-                    f"{assay_handler} but has multiple assays: "
-                    f"{';'.join(assay_options)}"
-                )
-
-        # check if a ticket has been assigned to the assay handler
-        if assay_handler.ticket is None:
-            ticket_errors.append(
-                f"{run_id} - {assay_handler.assay} couldn't be assigned a "
-                "ticket"
-            )
-
     if ticket_errors:
         for error in ticket_errors:
             Slack().send(error, warn=True, exit_fail=False)
@@ -429,6 +446,17 @@ def main():
     if args.demultiplex_job_id:
         # previous demultiplexing job specified to use fastqs from
         fastq_details = get_demultiplex_job_details(args.demultiplex_job_id)
+
+        demultiplex_job = dx.bindings.dxjob.DXJob(
+            dxid=args.demultiplex_job_id
+        ).describe()
+
+        for assay_handler in assay_handlers:
+            move_demultiplex_qc_files(
+                assay_handler.project.id,
+                demultiplex_job["project"],
+                demultiplex_job["folder"],
+            )
 
     elif args.fastqs:
         fastq_details = []
@@ -551,7 +579,9 @@ def main():
     )
 
     # Sort assay_handlers so those with hold=True are last
-    assay_handlers = sorted(assay_handlers, key=lambda h: manage_dict.is_held(h.config))
+    assay_handlers = sorted(
+        assay_handlers, key=lambda h: manage_dict.is_held(h.config)
+    )
 
     execution_errors = {}
 
@@ -623,7 +653,11 @@ def main():
                                 "https://platform.dnanexus.com/panx/projects/"
                                 f"{handler.project.id.replace('project-', '')}/monitor/"
                             ),
-                            ticket=handler.ticket,
+                            ticket=(
+                                handler.ticket["id"]
+                                if handler.ticket
+                                else None
+                            ),
                         )
 
                         for missing_sample in handler.missing_output_samples:
@@ -709,7 +743,7 @@ def main():
                     "https://platform.dnanexus.com/panx/projects/"
                     f"{handler.project.id.replace('project-', '')}/monitor/"
                 ),
-                ticket=handler.ticket,
+                ticket=handler.ticket["id"] if handler.ticket else None,
             )
 
         except Exception:
@@ -735,6 +769,8 @@ def main():
 
                 for error in errors:
                     error_msg += f"```{error}```"
+
+            prettier_print(f"{error_msg.strip('`')}")
 
             raise Exception(
                 Slack().send(
